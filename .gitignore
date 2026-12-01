@@ -1,32 +1,11 @@
-# Secrets / per-host config
+/target
+Cargo.lock
 .env
-config.json
-
-# Python caches
-__pycache__/
-*.pyc
-*.pyo
-
-# Virtual environments (created by install.sh / install.ps1)
-.venv/
-venv/
-
-# Build artifacts / installed-package metadata
-*.egg-info/
-build/
-dist/
-
-# Runtime data — the entire logs/ tree:
-#   logs/sysmon.db (+ .db-wal, .db-shm), logs/monitor.log,
-#   logs/bot_logs/*, logs/state/*, logs/log_archive/**
+config.toml
+data/
 logs/
-
-# Legacy CSV paths (kept for safety in case someone runs the old script)
-log_archive/
-power_log.txt
-power_log.csv
-
-# OS / editor
+*.db
+*.db-wal
+*.db-shm
+*.png
 .DS_Store
-Thumbs.db
-.idea/workspace.xml

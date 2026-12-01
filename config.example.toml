@@ -1,0 +1,89 @@
+# sysmon v2 configuration (read-only Linux monitor + Telegram alerts)
+# Copy to config.toml or run `sysmon init` to generate automatically.
+
+[general]
+# Optional display name override (defaults to system hostname)
+# host_label = "dev-vinc"
+# Directory for SQLite database and backups (relative paths resolve from config dir)
+data_dir = "data"
+# High-frequency sampling interval in seconds (kept in RAM ring buffer)
+sample_interval_secs = 5
+# How many minutes of high-frequency samples to keep in RAM
+ring_buffer_minutes = 15
+# Optional Pi-style power estimation model (only shown if enabled = true)
+[general.power_model]
+enabled = false
+idle_watts = 4.5
+load_watts = 7.5
+
+[storage]
+# Keep 1-minute rollups for N days
+raw_retention_days = 14
+# Keep 5-minute rollups for N days
+rollup_5m_retention_days = 90
+# Keep 1-hour rollups for N days (0 = forever)
+rollup_1h_retention_days = 730
+# Auto-import legacy v1 logs/sysmon.db if found on first startup
+auto_migrate_v1 = true
+
+[alerts]
+enabled = true
+# Repeat reminder interval while a condition stays breached
+cooldown_minutes = 30
+# Send recovery notification when metric drops below recovery threshold
+send_recovery = true
+# Sustained duration (seconds) before firing an alert (eliminates spike flapping)
+sustain_secs = 60
+# Hysteresis margin (% points below threshold required to recover)
+hysteresis_margin = 7.0
+# Alert on rapid RAM climb (percentage points gained within window_minutes)
+ram_rapid_climb_pct = 18.0
+ram_rapid_climb_window_mins = 10
+# Alert when linear disk-usage projection predicts full within N days (0 = disable)
+disk_full_warn_days = 7.0
+
+[thresholds]
+cpu_load = 90.0
+ram_usage = 85.0
+disk_usage = 90.0
+# Pressure Stall Information (10s avg % of time stalled)
+psi_cpu_some = 40.0
+psi_mem_some = 20.0
+psi_io_some = 35.0
+# Only evaluated on hosts that actually expose hardware thermal sensors
+temperature = 75.0
+# Load average normalized per CPU core (e.g. 2.0 = 8.0 load on 4-core host)
+load_per_core = 2.0
+
+[watchers]
+# Watch for kernel OOM kills and unexpected reboots
+oom_and_reboot = true
+# Alert when interactive SSH sessions open (read-only journald/auth watcher)
+ssh_login_alerts = true
+# How often to poll watched systemd services & endpoints (seconds)
+poll_interval_secs = 30
+# System-scope systemd units to monitor (read-only)
+system_services = ["ssh.service", "tailscaled.service"]
+# User-scope systemd units (`systemctl --user`) to monitor (read-only)
+user_services = ["t3code.service", "kokoro-tts.service"]
+# Optional process names that should always have >= 1 running instance
+required_processes = ["cloudflared"]
+
+# Optional read-only TCP/HTTP health probes
+# [[watchers.probes]]
+# name = "kokoro-tts"
+# kind = "tcp"          # "tcp" or "http"
+# target = "127.0.0.1:8880"
+# timeout_ms = 2000
+# expected_status = 200 # for kind = "http"
+
+[telegram]
+# Long-poll timeout in seconds
+poll_timeout_secs = 30
+# Default number of processes in /top
+top_processes = 8
+# Live /dashboard auto-refresh interval & max duration
+dashboard_refresh_secs = 15
+dashboard_duration_secs = 600
+# Daily digest summary (local server time "HH:MM", empty = disabled)
+daily_digest_time = "08:30"
