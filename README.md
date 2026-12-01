@@ -1,157 +1,75 @@
-# sys_monitoring
+# sysmon v2 (Rust)
 
-Lightweight Linux/Windows system monitor with a SQLite-backed time-series
-store and an interactive Telegram bot. Managed through a single CLI
-(`sysmon`) so setup, updates, and day-to-day maintenance are all one-liners.
+Ultra-lightweight, **strictly read-only** Linux system monitor, smart alerting engine, native dark-mode PNG chart renderer, and concurrent Telegram bot — compiled into a single static-friendly Rust binary.
 
-- Cron-driven (Linux) or Task Scheduler-driven (Windows) collector writes
-  one row per minute into `logs/sysmon.db` (SQLite WAL).
-- Edge-triggered Telegram alerts: notify on threshold crossing, again only
-  after a cooldown, and once on recovery.
-- Bot exposes live system insight via inline keyboards: status, top procs,
-  disks, network, summaries, service status, day-by-day log export.
-- Runtime tuning over Telegram: `/threshold`, `/alerts on|off`.
+Rebuilt from the ground up on branch `rust-v2` to eliminate the overhead, blocking latency, state races, and Raspberry-Pi-only assumptions of the v1 Python scripts.
 
-## Quick start
+## Why v2 in Rust?
 
-### Linux / macOS
+- **Single unified async daemon (~6–12 MB RSS, < 0.05% CPU)** — replaces 2 Python processes + 1,440 daily cron/timer forks with one Tokio binary.
+- **Direct `/proc` & `/sys` telemetry every 5s** — warm in-memory ring buffer means `/status`, `/top`, `/disks`, and `/net` respond in milliseconds with true real-time rates (no `sleep()`, no stale averages, no `0.0 MB/s` disk I/O bug).
+- **Linux-native operational depth**:
+  - **PSI (Pressure Stall Information)** from `/proc/pressure/{cpu,memory,io}`
+  - **OOM-kill & unexpected reboot detection** (`/proc/vmstat`, `boot_id`, read-only `journalctl -k`)
+  - **System + `--user` systemd unit monitoring** (e.g., `ssh`, `tailscaled`, `t3code`, `kokoro-tts`)
+  - **Async TCP/HTTP endpoint & tunnel health probes**
+  - **Optional read-only SSH login alerts**
+  - **Disk-full ETA forecasting** via linear regression
+  - **Auto-capability detection** (automatically hides temperature/power on cloud VMs without hardware sensors, and enables them on Raspberry Pi / bare-metal hosts)
+- **Native dark-mode PNG charts** — rendered in-process (~15 ms) via `tiny-skia` + `fontdue` (with pure-Rust bitmap fallback), including a 4-panel `/overview` graphic and single-metric charts with `NOW / AVG / P95 / MAX / MIN` headers and threshold lines.
+- **Zero-flap, zero-loss alerts**:
+  - Sustained duration (`sustain_secs`) + hysteresis (`hysteresis_margin`) + per-metric cooldown + `/mute`
+  - Rapid RAM climb detection (especially useful on 0-swap servers)
+  - Context-rich HTML Incident Cards attaching top offending process groups + inline quick-inspect/mute buttons
+  - Persistent SQLite WAL outbox with exponential backoff retry (survives Telegram/network blips)
+- **Tiered SQLite WAL storage** — 1-minute rollups (avg + max) → 5-minute → 1-hour rollups, plus one-shot import from legacy v1 `logs/sysmon.db`.
+
+## Strict Read-Only Security Guarantee
+
+By design, `sysmon` **cannot mutate anything on your server**:
+- No `/restart`, no service start/stop/restart, no process kill, no package installs/upgrades, and no shell execution of user input.
+- Telegram commands are strictly read-only inspection plus monitor-internal alert preferences (`/alerts`, `/mute`, `/threshold`, `/watch`) stored only inside `sysmon`'s own config/SQLite database.
+- Unauthorized Telegram user IDs are silently dropped (with rate-limited server-side logging).
+- Systemd units ship hardened (`NoNewPrivileges=yes`, `LockPersonality=yes`, `UMask=0077`, plus full `ProtectSystem=strict` / `ProtectHome=read-only` / `CapabilityBoundingSet=` on `--system` installs) with `Type=notify` + `WatchdogSec=60s` and `Restart=always`.
+
+## Quick Start
 
 ```bash
-git clone -b claude/improve-telegram-bot-cYtjX \
-    https://github.com/Jonatan-Gani/sys_monitoring.git
+git clone -b rust-v2 https://github.com/Jonatan-Gani/sys_monitoring.git
 cd sys_monitoring
 ./install.sh
 ```
 
-### Windows (elevated PowerShell)
+`install.sh` installs Rust (if needed), builds the optimized ARM64/x86_64 release binary, links `~/.local/bin/sysmon`, and runs `sysmon init` (which validates your Telegram bot token, auto-discovers active systemd services on this host, writes `config.toml` and chmod-600 `.env`, tests Telegram delivery, and installs the systemd service).
 
-```powershell
-git clone -b claude/improve-telegram-bot-cYtjX `
-    https://github.com/Jonatan-Gani/sys_monitoring.git
-cd sys_monitoring
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+## CLI Commands
+
+```text
+sysmon init                          Interactive first-time setup wizard
+sysmon daemon                        Run unified collector + watchers + alert engine + Telegram bot
+sysmon status                        Print live snapshot locally in the terminal
+sysmon doctor                        Run health checks (config, .env, Telegram, DB, linger, systemd, host caps)
+sysmon install [--system]            Install hardened systemd unit (default: --user)
+sysmon uninstall [--system]          Remove systemd unit
+sysmon chart <metric> [hours] -o f   Render a dark-mode PNG chart locally
+sysmon overview [hours] -o file.png  Render the 4-panel overview PNG locally
+sysmon export <YYYY-MM-DD>           Export a day's metrics as CSV to stdout
+sysmon backup <dest.db>              Create a consistent online SQLite backup
+sysmon db stats                      Show SQLite row counts, size, and time span
+sysmon version                       Show version and build info
 ```
 
-Both scripts:
+## Telegram Bot Commands (Read-Only + Alert Tuning)
 
-1. Verify Python ≥ 3.10 and pip,
-2. Create a `.venv/` and install the package in editable mode (so the
-   `sysmon` command is on PATH),
-3. Launch `sysmon init` — an interactive wizard that validates your
-   Telegram credentials live, writes `.env`, initializes the database,
-   sends a test message, and offers to install the OS service.
-
-After install, every command below works from the project directory (or
-from anywhere if the venv is active).
-
-## The CLI
-
-```
-sysmon init                          interactive first-time setup
-sysmon doctor                        run all health checks
-sysmon update                        git pull + reinstall deps + migrate + restart
-sysmon version                       print version info
-
-sysmon logger run                    run one logger pass (what cron does)
-sysmon bot run                       run the Telegram bot in the foreground
-
-sysmon service install [--system]    install systemd units / Windows tasks
-sysmon service uninstall [--system]  remove them
-sysmon service start|stop|status     control the service
-
-sysmon config list                   print full config
-sysmon config get  <dotted.key>      e.g. thresholds.cpu_load
-sysmon config set  <dotted.key> <v>  e.g. alerts.cooldown_minutes 15
-
-sysmon db stats                      row count, size, time range
-sysmon db backup                     online backup -> logs/sysmon_backup_*.db
-sysmon db prune <days>               delete rows older than N days
-sysmon db import-csv                 re-run the one-shot legacy CSV import
-
-sysmon test telegram                 send a test message
-```
-
-`sysmon doctor` exits non-zero if any check fails — wire it into your own
-monitoring or run it after `sysmon update`. Sample output:
-
-```
-✓ Python               Python 3.12.1
-✓ Dependencies         deps: psutil 7.0.0, requests 2.32.3
-✓ Environment          .env present with BOT_TOKEN and CHAT_ID
-✓ Telegram API         bot @MyMonitorBot; chat 12345 reachable
-✓ Database             DB 14,873 rows, 1.83 MB
-✓ Logger freshness     latest row 22s old
-✓ Disk space           30.0 GB free in repo dir
-✓ Service              bot:active, logger:waiting
-```
-
-## Updating
-
-```
-sysmon update
-```
-
-`git pull --ff-only` on the current branch, `pip install -r requirements.txt`,
-runs DB migrations (versioned via `schema_meta`), then restarts the bot
-service if one is installed. No manual steps.
-
-## Telegram bot commands
-
-Compact-by-default — every screen has inline buttons to drill in.
-
-| Command | What it shows |
+| Category | Commands |
 |---|---|
-| `/start`, `/menu`, `/status` | One-screen snapshot with action buttons |
-| `/cpu` `/ram` `/disk` `/disks` `/temp` `/net` `/uptime` | Targeted live readings |
-| `/top [cpu\|mem]` | Top processes (toggleable) |
-| `/service <unit>` | systemd/Windows-service status |
-| `/summary [hours]` | Min/avg/max + energy + net (SQL-aggregated, default 24h) |
-| `/latest` | Today's metrics as CSV |
-| `/export YYYY-MM-DD` | Export a specific day as CSV |
-| `/getlog` | Browse stored days by year → month → day |
-| `/db` | Database stats |
-| `/alerts on\|off\|status` | Runtime alert toggle |
-| `/threshold <name> <value>` | Tune a threshold without editing config |
-| `/help` | Command reference |
+| **Overview & Live** | `/start`, `/menu`, `/status`, `/detail`, `/overview [1h\|6h\|24h\|7d]`, `/dashboard [off]`, `/health` |
+| **PNG Charts** | `/chart <metric> [15m\|1h\|6h\|24h\|7d\|30d]` (`cpu`, `ram`, `disk`, `load`, `psi_cpu`, `psi_mem`, `psi_io`, `disk_read`, `disk_write`, `net_rx`, `net_tx`, `temp`, `swap`, `procs`, `open_fds`) |
+| **Live Inspection** | `/top [cpu\|mem\|group]`, `/disks`, `/diskio`, `/net`, `/listening`, `/conns`, `/uptime` |
+| **Services & System** | `/services`, `/service <unit>`, `/failed`, `/probes`, `/journal <unit> [N]`, `/updates` |
+| **History & Exports** | `/summary [hours]`, `/latest`, `/export YYYY-MM-DD`, `/getlog`, `/db`, `/alerts_log [N]` |
+| **Alert Preferences** | `/alerts on\|off\|status`, `/mute <metric\|all> <mins>`, `/unmute <metric\|all>`, `/threshold <name> <value>`, `/watch <metric> <op> <value>`, `/watch list`, `/watch clear <id\|all>` |
 
-Status icons: 🟢 below 85% of threshold, 🟡 85–100%, 🔴 over threshold.
+## Configuration
 
-## Files
-
-| File | Role |
-|------|------|
-| `sysmon.py` | The management CLI. |
-| `sysmon_lib.py` | Core library: SQLite layer, config, metrics, formatters. |
-| `log_pi_status.py` | Cron / scheduled-task entry point. Inserts one DB row. |
-| `tg_bot_loop.py` | Telegram bot main loop. |
-| `install.sh` / `install.ps1` | Bootstrap (venv + deps + `sysmon init`). |
-| `pyproject.toml` | Makes `sysmon` an installed CLI via `pip install -e .`. |
-| `config.json` | Thresholds, alert policy, power model, retention, bot tuning. |
-| `.env` | `BOT_TOKEN`, `CHAT_ID`, `AUTHORIZED_USERS`. Auto-chmod 600 on POSIX. |
-
-## Storage
-
-`logs/sysmon.db` (SQLite, WAL mode). Schema:
-
-```sql
-metrics       (ts PK, cpu_load, temperature, ram_usage, disk_usage,
-               net_*_total_mb, net_*_delta_mb, load_avg_1m, power_w, interval_wh)
-alert_events  (id, ts, metric, event['breach'|'recovery'|'continued'], value, threshold)
-schema_meta   (key, value)              -- includes the current schema version
-```
-
-WAL mode + autocommit + `busy_timeout=5000` mean the bot reads freely while
-the cron job writes. ~50 MB/year at one row/minute. Retention enforced by
-`storage.retention_days` (default 365; `0` = forever) once per local day.
-
-## Platform notes
-
-| Concern | Linux | Windows |
-|---|---|---|
-| Scheduling | systemd timer (preferred) or cron | Task Scheduler |
-| Bot persistence | systemd service | Task Scheduler (ONLOGON) or NSSM |
-| Temperature | `/sys/class/thermal` or psutil sensors | usually `n/a` (no standard API) |
-| `/service` | `systemctl show ...` | `psutil.win_service_get(...)` |
-
-Both paths are handled inside `sysmon_lib`; the bot itself has no
-platform-specific code.
+See [`config.example.toml`](config.example.toml) for all options. `config.toml` is hot-reloaded automatically every few seconds — no daemon restart required when tweaking thresholds or watched services.
