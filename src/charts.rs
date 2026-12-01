@@ -1,5 +1,4 @@
 use std::fs;
-use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone, Utc};
@@ -98,12 +97,14 @@ struct FontBank {
     mono: Option<Font>,
 }
 
-static FONT_BANK: OnceLock<FontBank> = OnceLock::new();
-
 fn load_first_font(paths: &[&str]) -> Option<Font> {
+    let settings = FontSettings {
+        scale: 20.0,
+        ..FontSettings::default()
+    };
     for path in paths {
         if let Ok(bytes) = fs::read(path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+            if let Ok(font) = Font::from_bytes(bytes, settings) {
                 return Some(font);
             }
         }
@@ -111,56 +112,62 @@ fn load_first_font(paths: &[&str]) -> Option<Font> {
     None
 }
 
-fn system_fonts() -> &'static FontBank {
-    FONT_BANK.get_or_init(|| {
-        let regular = load_first_font(&[
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        ]);
-        let bold = load_first_font(&[
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        ]);
-        let mono = load_first_font(&[
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        ]);
-        FontBank {
-            regular,
-            bold,
-            mono,
-        }
-    })
+fn load_system_fonts() -> FontBank {
+    let regular = load_first_font(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ]);
+    let bold = load_first_font(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    ]);
+    let mono = load_first_font(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    ]);
+    FontBank {
+        regular,
+        bold,
+        mono,
+    }
 }
 
-#[derive(Clone, Copy)]
 struct TextRenderer {
-    use_ttf: bool,
+    bank: Option<FontBank>,
+}
+
+impl Drop for TextRenderer {
+    fn drop(&mut self) {
+        self.bank.take();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
 }
 
 impl TextRenderer {
     fn system() -> Self {
-        Self { use_ttf: true }
+        Self {
+            bank: Some(load_system_fonts()),
+        }
     }
 
     #[cfg(test)]
     fn bitmap_only() -> Self {
-        Self { use_ttf: false }
+        Self { bank: None }
     }
 
-    fn font_for(&self, style: FontStyle) -> Option<&'static Font> {
-        if !self.use_ttf {
-            return None;
-        }
-        let bank = system_fonts();
+    fn font_for(&self, style: FontStyle) -> Option<&Font> {
+        let bank = self.bank.as_ref()?;
         match style {
             FontStyle::Regular => bank.regular.as_ref().or(bank.bold.as_ref()),
             FontStyle::Bold => bank.bold.as_ref().or(bank.regular.as_ref()),

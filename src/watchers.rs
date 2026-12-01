@@ -100,6 +100,7 @@ async fn run_readonly_cmd(
 ) -> Result<std::process::Output> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
