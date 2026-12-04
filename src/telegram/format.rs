@@ -1,3 +1,6 @@
+use crate::analytics::{
+    compute_stress_from_sample, RollingBaseline, StressBreakdown, WindowAnalytics,
+};
 use crate::config::Config;
 use crate::models::{
     AlertEvent, DbStats, DiskDeviceIo, DiskForecast, DiskMount, HostInfo, ListeningSocket,
@@ -339,6 +342,7 @@ pub fn render_status_card(
                 { "text": "🌐 Network", "callback_data": "nav:net" }
             ],
             [
+                { "text": "🔥 Stress", "callback_data": "nav:stress" },
                 { "text": "📈 24h Summary", "callback_data": "summary:24h" },
                 { "text": "⚙️ Alerts", "callback_data": "nav:settings" }
             ]
@@ -1018,6 +1022,539 @@ pub fn render_summary(
     (out, keyboard)
 }
 
+fn fmt_delta(val: f64, baseline: f64, has_baseline: bool) -> String {
+    if !has_baseline || !val.is_finite() || !baseline.is_finite() {
+        return "   -".to_string();
+    }
+    let d = val - baseline;
+    if d.abs() < 0.05 {
+        "  0.0".to_string()
+    } else {
+        format!("{:+5.1}", d)
+    }
+}
+
+fn stress_bar(val: f64) -> String {
+    let filled = ((val.clamp(0.0, 100.0) / 10.0).round() as usize).min(10);
+    format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+/// Renders calibrated percentile + rolling-baseline analytics for `/summary`.
+pub fn render_analytics_summary(analytics: &WindowAnalytics, host_label: &str) -> (String, Value) {
+    let window_hours = analytics.window_hours;
+    let code = window_code_from_hours(window_hours);
+    let label = html_escape(host_label);
+    let b = &analytics.baseline_7d;
+    let has_base = b.sample_count > 0;
+    let b_days = b.window_days.max(1);
+    let win_mins = b.sustain_window_mins.max(1);
+
+    let mut out = format!("📈 <b>{label} — {code} Analytics</b>\n");
+
+    if analytics.sample_count == 0 {
+        out.push_str("<i>No historical samples recorded for this window yet.</i>");
+    } else {
+        let ep_count = analytics.episodes.len();
+        let stress_icon = if ep_count == 0 {
+            "🟢"
+        } else if analytics.stressed_pct() >= 10.0 {
+            "🔴"
+        } else {
+            "🟡"
+        };
+        let cal_tag = if b.calibrated {
+            format!("{b_days}d p95 {:.1}", analytics.threshold_used)
+        } else {
+            format!("warm-up {:.1}", analytics.threshold_used)
+        };
+        let _ = writeln!(
+            out,
+            "{stress_icon} <b>Stress ({win_mins}m MA):</b> p50 <b>{:.1}</b> · p95 <b>{:.1}</b> · max {:.1} <i>({cal_tag})</i>",
+            analytics.stress.p50, analytics.stress.p95, analytics.stress.max
+        );
+        if ep_count == 0 {
+            let _ = writeln!(
+                out,
+                "• <b>Abnormal episodes:</b> 0 (0m above calibrated p95)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "• <b>Abnormal episodes:</b> <b>{}</b> ({}m / {:.1}% of window · driver: <b>{}</b>)",
+                ep_count,
+                analytics.stressed_mins,
+                analytics.stressed_pct(),
+                html_escape(analytics.dominant_driver.short_label()),
+            );
+        }
+
+        let mut pre = String::new();
+        let _ = writeln!(pre, "Metric    p50    p95    p99  Δ{b_days}d");
+        let _ = writeln!(
+            pre,
+            "Stress  {:5.1}  {:5.1}  {:5.1} {}",
+            analytics.stress.p50,
+            analytics.stress.p95,
+            analytics.stress.p99,
+            fmt_delta(analytics.stress.mean, b.stress.mean, has_base),
+        );
+        let _ = writeln!(
+            pre,
+            "CPU %   {:5.1}  {:5.1}  {:5.1} {}",
+            analytics.cpu.p50,
+            analytics.cpu.p95,
+            analytics.cpu.p99,
+            fmt_delta(analytics.cpu.mean, b.cpu.mean, has_base),
+        );
+        let _ = writeln!(
+            pre,
+            "RAM %   {:5.1}  {:5.1}  {:5.1} {}",
+            analytics.ram.p50,
+            analytics.ram.p95,
+            analytics.ram.p99,
+            fmt_delta(analytics.ram.mean, b.ram.mean, has_base),
+        );
+        let _ = writeln!(
+            pre,
+            "Load/c  {:5.2}  {:5.2}  {:5.2} {}",
+            analytics.load_per_core.p50,
+            analytics.load_per_core.p95,
+            analytics.load_per_core.p99,
+            fmt_delta(analytics.load_per_core.mean, b.load_per_core.mean, has_base),
+        );
+        let _ = writeln!(
+            pre,
+            "Disk %  avg {:4.1}  max {:4.1}",
+            analytics.disk_avg, analytics.disk_max
+        );
+
+        if analytics.psi_cpu_p95.is_some()
+            || analytics.psi_mem_p95.is_some()
+            || analytics.psi_io_p95.is_some()
+        {
+            let c = analytics
+                .psi_cpu_p95
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".into());
+            let m = analytics
+                .psi_mem_p95
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".into());
+            let io = analytics
+                .psi_io_p95
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".into());
+            let _ = writeln!(pre, "PSI p95 c:{c} m:{m} io:{io}");
+        }
+
+        if let (Some(t_p95), Some(t_max)) = (analytics.temp_p95, analytics.temp_max) {
+            let _ = writeln!(pre, "Temp °C p95 {:4.1}  max {:4.1}", t_p95, t_max);
+        }
+
+        let _ = writeln!(
+            pre,
+            "Disk IO R {:.2} / W {:.2} MB/s",
+            analytics.disk_read_avg_mbs, analytics.disk_write_avg_mbs
+        );
+        let _ = write!(
+            pre,
+            "Net tot ↓ {} / ↑ {}",
+            format_bytes_f64(analytics.net_rx_total_mb * MIB),
+            format_bytes_f64(analytics.net_tx_total_mb * MIB)
+        );
+
+        let _ = write!(out, "<pre>{}</pre>", html_escape(&pre));
+
+        if !analytics.episodes.is_empty() {
+            out.push_str("\n<b>Recent Abnormal Episodes:</b>\n");
+            for ep in analytics.episodes.iter().rev().take(3) {
+                let ts = format_ts_short(ep.start_ts);
+                let _ = writeln!(
+                    out,
+                    "• <code>{ts}</code> {} <b>{}</b> — {}m (peak {:.1})",
+                    ep.driver.emoji(),
+                    html_escape(ep.driver.short_label()),
+                    ep.duration_mins,
+                    ep.peak_stress,
+                );
+            }
+        }
+    }
+
+    let btn = |w: &str, h: u64| {
+        let text = if window_hours == h {
+            format!("✓ {w}")
+        } else {
+            w.to_string()
+        };
+        json!({ "text": text, "callback_data": format!("summary:{w}") })
+    };
+
+    let overview_window = match window_hours {
+        h if h <= 1 => "1h",
+        h if h <= 6 => "6h",
+        h if h <= 24 => "24h",
+        _ => "7d",
+    };
+
+    let keyboard = json!({
+        "inline_keyboard": [
+            [
+                btn("6h", 6),
+                btn("24h", 24),
+                btn("72h", 72),
+                btn("7d", 168),
+                btn("30d", 720)
+            ],
+            [
+                { "text": "🔥 Stress View", "callback_data": "nav:stress" },
+                { "text": "📊 Overview PNG", "callback_data": format!("chart:overview:{overview_window}") },
+                { "text": "⬅️ Status", "callback_data": "nav:status" }
+            ]
+        ]
+    });
+
+    (out.trim_end().to_string(), keyboard)
+}
+
+/// Renders the dedicated `/stress` live contention & 7-day calibration card.
+pub fn render_stress_card(
+    host: &HostInfo,
+    sample: &Sample,
+    rolling: &StressBreakdown,
+    analytics_24h: &WindowAnalytics,
+    cfg: &Config,
+) -> (String, Value) {
+    let label = html_escape(host_display_name(host, cfg));
+    let b = &analytics_24h.baseline_7d;
+    let threshold = analytics_24h.threshold_used;
+    let win_mins = cfg.alerts.stress_window_mins.max(1);
+    let badge = status_badge(rolling.total, threshold);
+
+    let cal_status = if b.calibrated {
+        format!(
+            "calibrated ({}d · {} samples)",
+            b.window_days, b.sample_count
+        )
+    } else {
+        format!(
+            "warming up ({:.1}h / {}h min)",
+            b.span_hours, cfg.alerts.baseline_min_hours
+        )
+    };
+
+    let mut out = format!(
+        "🔥 <b>Sustained Stress — {label}</b>\n\
+         {badge} <b>{win_mins}m Stress: {:.1}/100</b> ({}) • <b>{}</b>\n\
+         <i>Baseline: {}</i>\n",
+        rolling.total,
+        if rolling.total >= threshold {
+            "ABNORMAL"
+        } else if rolling.total >= threshold * 0.85 {
+            "ELEVATED"
+        } else {
+            "NOMINAL"
+        },
+        html_escape(rolling.driver.label()),
+        html_escape(&cal_status),
+    );
+
+    let mut pre = String::new();
+    let _ = writeln!(
+        pre,
+        "CPU Cont : {:5.1} [{}]",
+        rolling.cpu,
+        stress_bar(rolling.cpu)
+    );
+    let _ = writeln!(
+        pre,
+        "Mem Pres : {:5.1} [{}]",
+        rolling.mem,
+        stress_bar(rolling.mem)
+    );
+    let _ = writeln!(
+        pre,
+        "IO Stall : {:5.1} [{}]",
+        rolling.io,
+        stress_bar(rolling.io)
+    );
+    if sample.temperature_c.is_some() {
+        let _ = writeln!(
+            pre,
+            "Thermal  : {:5.1} [{}]",
+            rolling.thermal,
+            stress_bar(rolling.thermal)
+        );
+    }
+    let _ = writeln!(
+        pre,
+        "{}d Base  : MA {:4.1} · p50 {:4.1} · p95 {:4.1} · p99 {:4.1}",
+        b.window_days.max(1),
+        b.stress.mean,
+        b.stress.p50,
+        b.stress.p95,
+        b.stress.p99
+    );
+    let _ = write!(
+        pre,
+        "Alert >= : {:4.1} (floor {:.0}, sustain {}s)",
+        threshold, cfg.alerts.stress_min_floor, cfg.alerts.stress_sustain_secs
+    );
+
+    let _ = writeln!(out, "<pre>{}</pre>", html_escape(&pre));
+
+    if analytics_24h.episodes.is_empty() {
+        out.push_str("✅ <b>Last 24h:</b> No abnormal sustained-stress episodes.");
+    } else {
+        let _ = writeln!(
+            out,
+            "<b>Last 24h Episodes ({} · {}m total):</b>",
+            analytics_24h.episodes.len(),
+            analytics_24h.stressed_mins
+        );
+        for ep in analytics_24h.episodes.iter().rev().take(5) {
+            let ts = format_ts_short(ep.start_ts);
+            let _ = writeln!(
+                out,
+                "• <code>{ts}</code> {} <b>{}</b> — {}m (avg {:.1}, peak {:.1})",
+                ep.driver.emoji(),
+                html_escape(ep.driver.short_label()),
+                ep.duration_mins,
+                ep.avg_stress,
+                ep.peak_stress,
+            );
+        }
+    }
+
+    let keyboard = json!({
+        "inline_keyboard": [
+            [
+                { "text": "🔄 Refresh", "callback_data": "nav:stress" },
+                { "text": "📈 24h Analytics", "callback_data": "summary:24h" }
+            ],
+            [
+                { "text": "⚙️ Alert Settings", "callback_data": "nav:settings" },
+                { "text": "⬅️ Status", "callback_data": "nav:status" }
+            ]
+        ]
+    });
+
+    (out.trim_end().to_string(), keyboard)
+}
+
+/// Computes a 0-100 health score anchored on calibrated composite stress (contention)
+/// plus hard safety guardrails — productive CPU utilization alone does not penalize health.
+pub fn compute_calibrated_health_score(
+    host: &HostInfo,
+    sample: &Sample,
+    rolling: &StressBreakdown,
+    baseline: Option<&RollingBaseline>,
+    cfg: &Config,
+    services: &[ServiceStatus],
+    probes: &[ProbeResult],
+) -> (u8, Vec<String>) {
+    let mut score: f64 = 100.0;
+    let mut notes = Vec::new();
+
+    let threshold = baseline
+        .map(|b| {
+            b.effective_stress_threshold(
+                cfg.alerts.stress_min_floor,
+                cfg.alerts.stress_fallback_threshold,
+            )
+        })
+        .unwrap_or(cfg.alerts.stress_fallback_threshold);
+
+    // 1. Calibrated Sustained Stress (replaces raw CPU% penalty)
+    if rolling.total >= threshold {
+        let excess = (rolling.total - threshold).max(0.0);
+        let penalty = (20.0 + excess * 0.4).min(35.0);
+        score -= penalty;
+        notes.push(format!(
+            "Abnormal {} stress: {:.1}/100 (≥ 7d p95 {:.1})",
+            rolling.driver.short_label(),
+            rolling.total,
+            threshold
+        ));
+    } else if rolling.total >= threshold * 0.85 {
+        score -= 10.0;
+        notes.push(format!(
+            "Elevated {} stress: {:.1}/100",
+            rolling.driver.short_label(),
+            rolling.total
+        ));
+    }
+
+    // 2. Hard Guardrails: RAM, Disk, Memory PSI, Thermal, Swap, OOM
+    let ram_t = cfg.thresholds.ram_usage;
+    if ram_t > 0.0 && sample.mem.used_pct >= ram_t {
+        score -= 25.0;
+        notes.push(format!(
+            "RAM critical: {:.1}% (≥ {:.0}%)",
+            sample.mem.used_pct, ram_t
+        ));
+    } else if ram_t > 0.0 && sample.mem.used_pct >= ram_t * 0.90 {
+        score -= 10.0;
+        notes.push(format!("RAM high: {:.1}%", sample.mem.used_pct));
+    }
+
+    let disk_t = cfg.thresholds.disk_usage;
+    if disk_t > 0.0 && sample.disk_root_pct >= disk_t {
+        score -= 25.0;
+        notes.push(format!(
+            "Root disk critical: {:.1}% (≥ {:.0}%)",
+            sample.disk_root_pct, disk_t
+        ));
+    } else if disk_t > 0.0 && sample.disk_root_pct >= disk_t * 0.88 {
+        score -= 10.0;
+        notes.push(format!("Root disk filling: {:.1}%", sample.disk_root_pct));
+    }
+
+    if let Some(psi) = &sample.psi {
+        if cfg.thresholds.psi_mem_some > 0.0 && psi.mem_some_avg10 >= cfg.thresholds.psi_mem_some {
+            score -= 15.0;
+            notes.push(format!("Memory PSI pressure: {:.1}%", psi.mem_some_avg10));
+        }
+    }
+
+    if let Some(temp) = sample.temperature_c {
+        let temp_t = cfg.thresholds.temperature;
+        if temp_t > 0.0 && temp >= temp_t {
+            score -= 15.0;
+            notes.push(format!("Temperature high: {:.1}°C (≥ {:.0}°C)", temp, temp_t));
+        }
+    }
+
+    if host.capabilities.has_swap && sample.mem.swap_total_bytes > 0 && sample.mem.swap_pct >= 80.0 {
+        score -= 10.0;
+        notes.push(format!("Heavy swap usage: {:.1}%", sample.mem.swap_pct));
+    }
+
+    if sample.oom_kills_total > 0 {
+        score -= 10.0;
+        notes.push(format!("OOM kills since boot: {}", sample.oom_kills_total));
+    }
+
+    let failed_services: Vec<&str> = services
+        .iter()
+        .filter(|s| !s.is_healthy())
+        .map(|s| s.name.as_str())
+        .collect();
+    if !failed_services.is_empty() {
+        score -= ((failed_services.len() as f64) * 15.0).min(30.0);
+        notes.push(format!("Services down: {}", failed_services.join(", ")));
+    }
+
+    let failed_probes: Vec<&str> = probes
+        .iter()
+        .filter(|p| !p.ok)
+        .map(|p| p.name.as_str())
+        .collect();
+    if !failed_probes.is_empty() {
+        score -= ((failed_probes.len() as f64) * 10.0).min(20.0);
+        notes.push(format!("Probes failing: {}", failed_probes.join(", ")));
+    }
+
+    (score.clamp(0.0, 100.0).round() as u8, notes)
+}
+
+/// Renders the stress-calibrated 0-100 health score report for `/health`.
+pub fn render_health_calibrated(
+    host: &HostInfo,
+    sample: &Sample,
+    rolling: &StressBreakdown,
+    baseline: Option<&RollingBaseline>,
+    cfg: &Config,
+    services: &[ServiceStatus],
+    probes: &[ProbeResult],
+) -> String {
+    let (score, notes) =
+        compute_calibrated_health_score(host, sample, rolling, baseline, cfg, services, probes);
+    let (icon, grade) = match score {
+        90..=100 => ("🟢", "Excellent"),
+        75..=89 => ("🟢", "Good"),
+        55..=74 => ("🟡", "Degraded"),
+        _ => ("🔴", "Critical"),
+    };
+
+    let filled = (score as usize) / 10;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+    let threshold = baseline
+        .map(|b| {
+            b.effective_stress_threshold(
+                cfg.alerts.stress_min_floor,
+                cfg.alerts.stress_fallback_threshold,
+            )
+        })
+        .unwrap_or(cfg.alerts.stress_fallback_threshold);
+
+    let label = html_escape(host_display_name(host, cfg));
+    let mut out = format!(
+        "🩺 <b>Health Score — {label}</b>\n{icon} <b>{score}/100 ({grade})</b> <code>[{bar}]</code>\n"
+    );
+
+    let live_stress = compute_stress_from_sample(sample, host.cpu_cores);
+    let mut checks = String::new();
+    let _ = writeln!(
+        checks,
+        "{} Stress  : {:5.1}/100 (p95 {:.1}, {})",
+        status_badge(rolling.total, threshold),
+        rolling.total,
+        threshold,
+        rolling.driver.short_label()
+    );
+    let _ = writeln!(
+        checks,
+        "   Live    : CPU {:4.1}% · Cont {:.0} · Mem {:.0} · IO {:.0}",
+        sample.cpu.total_pct, live_stress.cpu, live_stress.mem, live_stress.io
+    );
+    let _ = writeln!(
+        checks,
+        "{} RAM     : {:5.1}% (guard {:.0}%)",
+        status_badge(sample.mem.used_pct, cfg.thresholds.ram_usage),
+        sample.mem.used_pct,
+        cfg.thresholds.ram_usage
+    );
+    let _ = writeln!(
+        checks,
+        "{} Disk /  : {:5.1}% (guard {:.0}%)",
+        status_badge(sample.disk_root_pct, cfg.thresholds.disk_usage),
+        sample.disk_root_pct,
+        cfg.thresholds.disk_usage
+    );
+    if let Some(temp) = sample.temperature_c {
+        let _ = writeln!(
+            checks,
+            "{} Thermal : {:5.1}°C (guard {:.0}°C)",
+            status_badge(temp, cfg.thresholds.temperature),
+            temp,
+            cfg.thresholds.temperature
+        );
+    }
+    if !services.is_empty() {
+        let up = services.iter().filter(|s| s.is_healthy()).count();
+        let b = if up == services.len() { "🟢" } else { "🔴" };
+        let _ = writeln!(checks, "{b} Service : {up}/{} active", services.len());
+    }
+    if !probes.is_empty() {
+        let ok = probes.iter().filter(|p| p.ok).count();
+        let b = if ok == probes.len() { "🟢" } else { "🔴" };
+        let _ = writeln!(checks, "{b} Probes  : {ok}/{} ok", probes.len());
+    }
+
+    let _ = writeln!(out, "<pre>{}</pre>", html_escape(checks.trim_end()));
+
+    if notes.is_empty() {
+        out.push_str("✅ System contention and all safety guardrails are nominal.");
+    } else {
+        out.push_str("<b>Findings:</b>\n");
+        for note in &notes {
+            let _ = writeln!(out, "• {}", html_escape(note));
+        }
+    }
+
+    out.trim_end().to_string()
+}
 /// Computes a 0-100 health score and human-readable deduction notes using ONLY real metrics
 /// present on the host (skips missing thermal sensors, missing PSI, and disabled swap).
 pub fn compute_health_score(
@@ -1309,17 +1846,27 @@ pub fn render_settings(cfg: &Config, watches: &[WatchRule]) -> (String, Value) {
         "off"
     };
 
+    let mode_label = if cfg.alerts.legacy_static_alerts {
+        "Calibrated Stress + Legacy Static"
+    } else {
+        "Calibrated 95p Stress + Guardrails"
+    };
+
     let mut out = format!(
         "⚙️ <b>Alert Settings &amp; Watches</b>\n\
-         <b>Alerts:</b> {status}\n\
-         <b>Cooldown:</b> {}m • <b>Sustain:</b> {}s • <b>Hysteresis:</b> {:.1}\n\
-         <b>Recovery notices:</b> {rec}\n\
-         <b>Predictive:</b> RAM +{:.0}%/{}m • Disk &lt; {:.0}d\n",
+         <b>Alerts:</b> {status} ({mode_label})\n\
+         <b>Stress:</b> {}d rolling p95 · {}m MA · sustain {}s · floor {:.0}\n\
+         <b>Cooldown:</b> {}m • <b>Hysteresis:</b> {:.1} • <b>Recovery:</b> {rec}\n\
+         <b>Predictive:</b> RAM +{:.0}%/{}m (≥{:.0}%) • Disk &lt; {:.0}d\n",
+        cfg.alerts.baseline_days,
+        cfg.alerts.stress_window_mins,
+        cfg.alerts.stress_sustain_secs,
+        cfg.alerts.stress_min_floor,
         cfg.alerts.cooldown_minutes,
-        cfg.alerts.sustain_secs,
         cfg.alerts.hysteresis_margin,
         cfg.alerts.ram_rapid_climb_pct,
         cfg.alerts.ram_rapid_climb_window_mins,
+        cfg.alerts.ram_rapid_climb_min_pct,
         cfg.alerts.disk_full_warn_days
     );
 
@@ -1397,6 +1944,7 @@ pub fn render_alerts_log(events: &[AlertEvent]) -> String {
     for ev in events.iter().take(20) {
         let icon = match ev.event.as_str() {
             "breach" => "🔴",
+            "stress" => "🔥",
             "continued" => "🟠",
             "recovery" => "🟢",
             "oom" => "💥",
@@ -1481,7 +2029,8 @@ pub fn render_help() -> String {
      • /status — Compact live status card\n\
      • /detail — Full CPU, RAM, PSI, FD &amp; host breakdown\n\
      • /top [cpu|mem|group] — Top processes\n\
-     • /health — System health score (0–100)\n\
+     • /health — Calibrated system health score (0–100)\n\
+     • /stress — Live contention breakdown &amp; 7d p95 calibration\n\
      • /dashboard — Auto-refreshing live status card\n\n\
      <b>Infrastructure &amp; Network</b>\n\
      • /services — Monitored systemd units &amp; failed units\n\
@@ -1493,7 +2042,7 @@ pub fn render_help() -> String {
      <b>Charts &amp; History</b>\n\
      • /overview [1h|6h|24h|7d] — 4-panel PNG telemetry chart\n\
      • /chart &lt;metric&gt; [15m|1h|6h|24h|7d|30d] — Single metric PNG\n\
-     • /summary [6h|24h|72h|7d|30d] — Historical min/avg/max summary\n\
+     • /summary [6h|24h|72h|7d|30d] — Percentiles (p50/p95/p99), 7d drift &amp; stress episodes\n\
      • /export [hours] — Export telemetry CSV document\n\n\
      <b>Alerts &amp; Watches (monitor-only)</b>\n\
      • /alerts — Recent alert history\n\
