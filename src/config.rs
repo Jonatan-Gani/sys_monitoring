@@ -100,7 +100,15 @@ pub struct AlertsConfig {
     pub hysteresis_margin: f64,
     pub ram_rapid_climb_pct: f64,
     pub ram_rapid_climb_window_mins: u64,
+    pub ram_rapid_climb_min_pct: f64,
     pub disk_full_warn_days: f64,
+    pub baseline_days: u32,
+    pub stress_window_mins: u64,
+    pub stress_sustain_secs: u64,
+    pub stress_min_floor: f64,
+    pub stress_fallback_threshold: f64,
+    pub baseline_min_hours: u64,
+    pub legacy_static_alerts: bool,
 }
 
 impl Default for AlertsConfig {
@@ -113,7 +121,15 @@ impl Default for AlertsConfig {
             hysteresis_margin: 7.0,
             ram_rapid_climb_pct: 18.0,
             ram_rapid_climb_window_mins: 10,
+            ram_rapid_climb_min_pct: 65.0,
             disk_full_warn_days: 7.0,
+            baseline_days: 7,
+            stress_window_mins: 5,
+            stress_sustain_secs: 120,
+            stress_min_floor: 35.0,
+            stress_fallback_threshold: 55.0,
+            baseline_min_hours: 6,
+            legacy_static_alerts: false,
         }
     }
 }

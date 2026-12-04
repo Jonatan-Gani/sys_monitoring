@@ -155,6 +155,16 @@ pub async fn run_daemon(config_path: &Path) -> Result<()> {
     };
     let host_info = collector.host_info();
     let alerts = AlertEngine::new();
+    {
+        let alerts_c = alerts.clone();
+        let host_c = host_info.clone();
+        let cfg_c = initial_cfg.clone();
+        let storage_c = storage.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            alerts_c.refresh_baseline(&host_c, &cfg_c, &storage_c);
+        })
+        .await;
+    }
     let watchers = Arc::new(WatcherCoordinator::new());
 
     let http = reqwest::Client::builder()
@@ -310,6 +320,7 @@ pub async fn run_daemon(config_path: &Path) -> Result<()> {
                         let host_c = host.clone();
                         match tokio::task::spawn_blocking(move || {
                             let pruned = storage_c.run_rollups_and_prune(&cfg_c.storage);
+                            alerts_c.refresh_baseline(&host_c, &cfg_c, &storage_c);
                             alerts_c.evaluate_disk_forecast(&host_c, &cfg_c, &storage_c, chat_id);
                             pruned
                         })
@@ -552,6 +563,132 @@ async fn wait_for_shutdown_signal() {
 // =============================================================================
 // `sysmon status`
 // =============================================================================
+
+/// Prints calibrated sustained-stress breakdown, 7-day rolling baseline, and abnormal episodes.
+pub async fn cmd_stress(config_path: &Path, hours: u64) -> Result<()> {
+    let config = SharedConfig::load(config_path)?;
+    let cfg = config.get();
+    let db_path = config.db_path();
+    let storage = Storage::open(&db_path)
+        .with_context(|| format!("failed opening storage at {}", db_path.display()))?;
+
+    let cfg_clone = cfg.clone();
+    let collector = tokio::task::spawn_blocking(move || Collector::new(&cfg_clone))
+        .await
+        .context("failed initializing collector")?;
+    let host = collector.host_info();
+    let sample = collector
+        .latest_sample()
+        .unwrap_or_else(|| collector.tick(&cfg));
+    let live = crate::analytics::compute_stress_from_sample(&sample, host.cpu_cores);
+
+    let now_ts = Utc::now().timestamp();
+    let window_hours = hours.clamp(1, 24 * 90);
+    let since_ts = now_ts.saturating_sub((window_hours as i64).saturating_mul(3600));
+    let analytics = storage.analyze_window(since_ts, Some(now_ts), &host, &cfg)?;
+    let b = &analytics.baseline_7d;
+
+    let label = cfg
+        .general
+        .host_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&host.hostname);
+
+    println!("sysmon {} — Stress & Rolling Analytics ({})", env!("CARGO_PKG_VERSION"), label);
+    println!(
+        "Live Stress  : {:5.1}/100  [{}]  (CPU Cont {:.1} · Mem {:.1} · IO {:.1}{})",
+        live.total,
+        live.driver.label(),
+        live.cpu,
+        live.mem,
+        live.io,
+        if sample.temperature_c.is_some() {
+            format!(" · Temp {:.1}", live.thermal)
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "Baseline ({}d): {}  ({} samples, {:.1}h span, {}m rolling MA)",
+        b.window_days,
+        if b.calibrated { "CALIBRATED" } else { "WARMING UP" },
+        b.sample_count,
+        b.span_hours,
+        b.sustain_window_mins,
+    );
+    println!(
+        "Stress Dist  : MA {:4.1} · p50 {:4.1} · p95 {:4.1} · p99 {:4.1} · max {:4.1}  (alert >= {:.1})",
+        b.stress.mean,
+        b.stress.p50,
+        b.stress.p95,
+        b.stress.p99,
+        b.stress.max,
+        analytics.threshold_used,
+    );
+    println!();
+    println!(
+        "Window ({}h)  : {} samples | {} abnormal episodes | {}m ({:.1}%) above p95 | driver: {}",
+        window_hours,
+        analytics.sample_count,
+        analytics.episodes.len(),
+        analytics.stressed_mins,
+        analytics.stressed_pct(),
+        analytics.dominant_driver.label(),
+    );
+    println!("Metric       p50     p95     p99    {}d MA   Delta", b.window_days);
+    println!(
+        "Stress     {:5.1}   {:5.1}   {:5.1}   {:5.1}   {:+5.1}",
+        analytics.stress.p50,
+        analytics.stress.p95,
+        analytics.stress.p99,
+        b.stress.mean,
+        analytics.stress.mean - b.stress.mean,
+    );
+    println!(
+        "CPU %      {:5.1}   {:5.1}   {:5.1}   {:5.1}   {:+5.1}",
+        analytics.cpu.p50,
+        analytics.cpu.p95,
+        analytics.cpu.p99,
+        b.cpu.mean,
+        analytics.cpu.mean - b.cpu.mean,
+    );
+    println!(
+        "RAM %      {:5.1}   {:5.1}   {:5.1}   {:5.1}   {:+5.1}",
+        analytics.ram.p50,
+        analytics.ram.p95,
+        analytics.ram.p99,
+        b.ram.mean,
+        analytics.ram.mean - b.ram.mean,
+    );
+    println!(
+        "Load/core  {:5.2}   {:5.2}   {:5.2}   {:5.2}   {:+5.2}",
+        analytics.load_per_core.p50,
+        analytics.load_per_core.p95,
+        analytics.load_per_core.p99,
+        b.load_per_core.mean,
+        analytics.load_per_core.mean - b.load_per_core.mean,
+    );
+
+    if !analytics.episodes.is_empty() {
+        println!("\nRecent Abnormal Sustained-Stress Episodes:");
+        for ep in analytics.episodes.iter().rev().take(10) {
+            let ts = DateTime::<Utc>::from_timestamp(ep.start_ts, 0)
+                .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "unknown".into());
+            println!(
+                "  {ts}  {:<15}  {:>3}m  avg {:5.1}  peak {:5.1}",
+                ep.driver.short_label(),
+                ep.duration_mins,
+                ep.avg_stress,
+                ep.peak_stress,
+            );
+        }
+    }
+
+    Ok(())
+}
 
 /// Prints a concise, human-readable live telemetry snapshot to stdout.
 pub async fn cmd_status(config_path: &Path) -> Result<()> {

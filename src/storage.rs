@@ -7,10 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::config::StorageConfig;
+use crate::analytics::{self, RollingBaseline, WindowAnalytics};
+use crate::config::{Config, StorageConfig};
 use crate::models::{
-    AlertEvent, AlertStateRecord, DbStats, DiskForecast, MetricKey, OutboxItem, RollupRow,
-    SeriesPoint, WatchOp, WatchRule, WindowSummary,
+    AlertEvent, AlertStateRecord, DbStats, DiskForecast, HostInfo, MetricKey, OutboxItem,
+    RollupRow, SeriesPoint, WatchOp, WatchRule, WindowSummary,
 };
 
 const SCHEMA_VERSION: &str = "2";
@@ -593,6 +594,87 @@ impl Storage {
             }
             Ok(WindowSummary::default())
         })
+    }
+
+    /// Queries full `RollupRow` records in `[since_ts, until_ts]`, auto-selecting granularity.
+    pub fn query_rollups(&self, since_ts: i64, until_ts: i64) -> Result<Vec<RollupRow>> {
+        let span = until_ts.saturating_sub(since_ts);
+        let tables = table_candidates(span);
+        self.query_rollups_from_tables(tables, since_ts, until_ts)
+    }
+
+    /// Queries full `RollupRow` records preferring 1m granularity (ideal for 7-day rolling baseline calibration).
+    pub fn query_rollups_prefer_1m(&self, since_ts: i64, until_ts: i64) -> Result<Vec<RollupRow>> {
+        self.query_rollups_from_tables(&["metrics_1m", "metrics_5m", "metrics_1h"], since_ts, until_ts)
+    }
+
+    fn query_rollups_from_tables(
+        &self,
+        tables: &[&str],
+        since_ts: i64,
+        until_ts: i64,
+    ) -> Result<Vec<RollupRow>> {
+        self.with_reader(|conn| {
+            for &table in tables {
+                let sql = format!(
+                    "SELECT {ROLLUP_COLUMN_LIST}
+                     FROM {table}
+                     WHERE ts >= ?1 AND ts <= ?2
+                     ORDER BY ts ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params![since_ts, until_ts], row_to_rollup)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    /// Computes the rolling multi-day baseline (default 7d) from persisted rollups.
+    pub fn compute_rolling_baseline(&self, host: &HostInfo, cfg: &Config) -> Result<RollingBaseline> {
+        let now_ts = Utc::now().timestamp();
+        let days = cfg.alerts.baseline_days.clamp(1, 90);
+        let since_ts = now_ts.saturating_sub(i64::from(days) * 86_400);
+        let rows = self.query_rollups_prefer_1m(since_ts, now_ts)?;
+        let swap_total_mb = host.swap_total_bytes as f64 / (1024.0 * 1024.0);
+        Ok(analytics::compute_rolling_baseline(
+            &rows,
+            host.cpu_cores,
+            swap_total_mb,
+            days,
+            cfg.alerts.stress_window_mins.max(1),
+            cfg.alerts.baseline_min_hours,
+            now_ts,
+        ))
+    }
+
+    /// Computes rich percentile, baseline-delta, and sustained-stress episode analytics for `[since_ts, until_ts]`.
+    pub fn analyze_window(
+        &self,
+        since_ts: i64,
+        until_ts: Option<i64>,
+        host: &HostInfo,
+        cfg: &Config,
+    ) -> Result<WindowAnalytics> {
+        let end_ts = until_ts.unwrap_or_else(|| Utc::now().timestamp());
+        let window_hours = ((end_ts.saturating_sub(since_ts) + 1800) / 3600).max(1) as u64;
+        let baseline = self.compute_rolling_baseline(host, cfg)?;
+        let rows = self.query_rollups(since_ts, end_ts)?;
+        let swap_total_mb = host.swap_total_bytes as f64 / (1024.0 * 1024.0);
+        Ok(analytics::analyze_window(
+            &rows,
+            baseline,
+            host.cpu_cores,
+            swap_total_mb,
+            window_hours,
+            cfg.alerts.stress_window_mins.max(1),
+            cfg.alerts.stress_min_floor,
+            cfg.alerts.stress_fallback_threshold,
+        ))
     }
 
     /// Returns distinct `YYYY-MM-DD` local dates across metric tables, newest first.

@@ -1,3 +1,4 @@
+use crate::analytics::{compute_ring_rolling_stress, compute_stress_from_sample};
 use crate::charts;
 use crate::config::{Config, Secrets, SharedConfig, ThresholdsConfig};
 use crate::models::{HostInfo, MetricKey, Sample, SeriesPoint, ServiceScope, ServiceStatus, WatchOp};
@@ -640,10 +641,18 @@ async fn send_daily_digest(ctx: &BotContext, cfg: &Config, date_label: &str) -> 
     })
     .await??;
 
-    let summary = ctx
-        .storage
-        .summarize_window(since_ts, Some(now_ts))
-        .unwrap_or_default();
+    let analytics = {
+        let storage_c = ctx.storage.clone();
+        let host_c = host.clone();
+        let cfg_c = cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            storage_c.analyze_window(since_ts, Some(now_ts), &host_c, &cfg_c)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default()
+    };
     let services = ctx.watchers.cached_services();
     let probes = ctx.watchers.cached_probes();
     let recent_alerts = ctx
@@ -661,27 +670,63 @@ async fn send_daily_digest(ctx: &BotContext, cfg: &Config, date_label: &str) -> 
         html_escape(date_label)
     );
 
-    if summary.sample_count > 0 {
+    if analytics.sample_count > 0 {
+        let b = &analytics.baseline_7d;
+        let b_days = b.window_days.max(1);
+        let ep_count = analytics.episodes.len();
+        let stress_icon = if ep_count == 0 {
+            "🟢"
+        } else if analytics.stressed_pct() >= 10.0 {
+            "🔴"
+        } else {
+            "🟡"
+        };
         let _ = writeln!(
             caption,
-            "• <b>CPU:</b> min {:.1}% · avg <b>{:.1}%</b> · max {:.1}%",
-            summary.cpu_min, summary.cpu_avg, summary.cpu_max
+            "• {stress_icon} <b>Stress (24h):</b> p50 {:.1} · p95 <b>{:.1}</b> (<i>{b_days}d p95 {:.1}</i>) · <b>{ep_count}</b> episodes ({}m)",
+            analytics.stress.p50,
+            analytics.stress.p95,
+            analytics.threshold_used,
+            analytics.stressed_mins
+        );
+        if ep_count > 0 {
+            let _ = writeln!(
+                caption,
+                "• <b>Top Stress Driver:</b> {} {}",
+                analytics.dominant_driver.emoji(),
+                html_escape(analytics.dominant_driver.label())
+            );
+        }
+        let cpu_delta = if b.sample_count > 0 {
+            format!(" ({:+.1} vs {b_days}d)", analytics.cpu.mean - b.cpu.mean)
+        } else {
+            String::new()
+        };
+        let ram_delta = if b.sample_count > 0 {
+            format!(" ({:+.1} vs {b_days}d)", analytics.ram.mean - b.ram.mean)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            caption,
+            "• <b>CPU:</b> p50 {:.1}% · p95 <b>{:.1}%</b>{cpu_delta}",
+            analytics.cpu.p50, analytics.cpu.p95
         );
         let _ = writeln!(
             caption,
-            "• <b>RAM:</b> min {:.1}% · avg <b>{:.1}%</b> · max {:.1}%",
-            summary.ram_min, summary.ram_avg, summary.ram_max
+            "• <b>RAM:</b> p50 {:.1}% · p95 <b>{:.1}%</b>{ram_delta}",
+            analytics.ram.p50, analytics.ram.p95
         );
         let _ = writeln!(
             caption,
-            "• <b>Disk /:</b> {:.1}% (max {:.1}%) · <b>Load1:</b> avg {:.2} / max {:.2}",
-            summary.disk_avg, summary.disk_max, summary.load_avg, summary.load_max
+            "• <b>Disk /:</b> {:.1}% (max {:.1}%) · <b>Load/c p95:</b> {:.2}",
+            analytics.disk_avg, analytics.disk_max, analytics.load_per_core.p95
         );
         let _ = writeln!(
             caption,
             "• <b>Net 24h:</b> ↓ {} · ↑ {}",
-            format_bytes_f64(summary.net_rx_total_mb * MIB),
-            format_bytes_f64(summary.net_tx_total_mb * MIB)
+            format_bytes_f64(analytics.net_rx_total_mb * MIB),
+            format_bytes_f64(analytics.net_tx_total_mb * MIB)
         );
     } else {
         caption.push_str("• <i>Collecting 24h baseline metrics...</i>\n");
@@ -791,6 +836,7 @@ async fn handle_message(rt: BotRuntime, msg: Message) {
             }
         }
         "health" => cmd_health(ctx, chat_id).await,
+        "stress" | "analytics" => cmd_stress(ctx, chat_id, None).await,
         "alerts_log" => cmd_alerts_log(ctx, chat_id, &args, None).await,
         "db" => cmd_db(ctx, chat_id).await,
         "latest" => cmd_export_latest(ctx, chat_id).await,
@@ -983,6 +1029,7 @@ async fn handle_callback(rt: BotRuntime, cb: CallbackQuery) {
 
     match data {
         "nav:status" => cmd_status(ctx, chat_id, message_id).await,
+        "nav:stress" => cmd_stress(ctx, chat_id, message_id).await,
         "view:status" => cmd_status(ctx, chat_id, None).await,
         "nav:detail" => cmd_detail(ctx, chat_id, message_id).await,
         "view:top" => cmd_top(ctx, chat_id, "cpu", None).await,
@@ -1763,16 +1810,53 @@ async fn cmd_updates(ctx: &BotContext, chat_id: i64) {
 async fn cmd_summary(ctx: &BotContext, chat_id: i64, win: WindowSpec, edit_msg_id: Option<i64>) {
     let now_ts = Utc::now().timestamp();
     let since_ts = now_ts.saturating_sub(win.secs);
-    let hours = ((win.secs + 1800) / 3600).max(1) as u64;
     let cfg = ctx.config.get();
     let host = ctx.collector.host_info();
-    let host_label = host_display_name(&host, &cfg);
+    let host_label = host_display_name(&host, &cfg).to_string();
 
-    let summary = ctx
-        .storage
-        .summarize_window(since_ts, Some(now_ts))
-        .unwrap_or_default();
-    let (html, kb) = format::render_summary(hours, &summary, host_label);
+    let storage_c = ctx.storage.clone();
+    let host_c = host.clone();
+    let cfg_c = cfg.clone();
+    let analytics = tokio::task::spawn_blocking(move || {
+        storage_c.analyze_window(since_ts, Some(now_ts), &host_c, &cfg_c)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
+
+    let (html, kb) = format::render_analytics_summary(&analytics, &host_label);
+    send_or_edit(ctx, chat_id, edit_msg_id, &html, Some(&kb)).await;
+}
+
+async fn cmd_stress(ctx: &BotContext, chat_id: i64, edit_msg_id: Option<i64>) {
+    let Some(sample) = ctx.collector.latest_sample() else {
+        send_text(ctx, chat_id, "⏳ Collecting initial telemetry sample...", None).await;
+        return;
+    };
+    let host = ctx.collector.host_info();
+    let cfg = ctx.config.get();
+    let win_secs = (cfg.alerts.stress_window_mins.max(1) as i64).saturating_mul(60);
+    let ring = ctx
+        .collector
+        .ring_samples(sample.ts.saturating_sub(win_secs));
+    let rolling = compute_ring_rolling_stress(&ring, sample.ts, win_secs, host.cpu_cores)
+        .unwrap_or_else(|| compute_stress_from_sample(&sample, host.cpu_cores));
+
+    let now_ts = Utc::now().timestamp();
+    let since_24h = now_ts.saturating_sub(86_400);
+    let storage_c = ctx.storage.clone();
+    let host_c = host.clone();
+    let cfg_c = cfg.clone();
+    let analytics_24h = tokio::task::spawn_blocking(move || {
+        storage_c.analyze_window(since_24h, Some(now_ts), &host_c, &cfg_c)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
+
+    let (html, kb) = format::render_stress_card(&host, &sample, &rolling, &analytics_24h, &cfg);
     send_or_edit(ctx, chat_id, edit_msg_id, &html, Some(&kb)).await;
 }
 
@@ -1785,7 +1869,32 @@ async fn cmd_health(ctx: &BotContext, chat_id: i64) {
     let cfg = ctx.config.get();
     let services = ctx.watchers.cached_services();
     let probes = ctx.watchers.cached_probes();
-    let html = format::render_health(&host, &sample, &cfg, &services, &probes);
+    let win_secs = (cfg.alerts.stress_window_mins.max(1) as i64).saturating_mul(60);
+    let ring = ctx
+        .collector
+        .ring_samples(sample.ts.saturating_sub(win_secs));
+    let rolling = compute_ring_rolling_stress(&ring, sample.ts, win_secs, host.cpu_cores)
+        .unwrap_or_else(|| compute_stress_from_sample(&sample, host.cpu_cores));
+
+    let storage_c = ctx.storage.clone();
+    let host_c = host.clone();
+    let cfg_c = cfg.clone();
+    let baseline = tokio::task::spawn_blocking(move || {
+        storage_c.compute_rolling_baseline(&host_c, &cfg_c)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok());
+
+    let html = format::render_health_calibrated(
+        &host,
+        &sample,
+        &rolling,
+        baseline.as_ref(),
+        &cfg,
+        &services,
+        &probes,
+    );
     send_text(ctx, chat_id, &html, None).await;
 }
 
@@ -2257,6 +2366,8 @@ async fn cmd_unmute(ctx: &BotContext, chat_id: i64, args: &[String]) {
         let mut last_err = None;
         for key in [
             "all",
+            "system_stress",
+            "stress",
             "cpu_load",
             "cpu",
             "ram_usage",
@@ -2324,6 +2435,8 @@ fn mute_key_with_aliases(storage: &Storage, key: &str, until: Option<i64>) -> an
 
 fn alert_key_alias(key: &str) -> Option<&'static str> {
     match key {
+        "stress" => Some("system_stress"),
+        "system_stress" => Some("stress"),
         "cpu" => Some("cpu_load"),
         "cpu_load" => Some("cpu"),
         "ram" | "mem" | "memory" => Some("ram_usage"),

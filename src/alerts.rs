@@ -1,7 +1,13 @@
+use std::sync::{Arc, RwLock};
+
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::json;
 
+use crate::analytics::{
+    compute_ring_rolling_stress, compute_stress_from_sample, RollingBaseline, StressBreakdown,
+    StressDriver,
+};
 use crate::config::Config;
 use crate::models::{
     AlertStateRecord, DiskForecast, HostInfo, MetricKey, ProcessGroup, Sample, WatchRule,
@@ -121,13 +127,37 @@ pub enum TransitionAction {
     FireRecovery { incident_secs: i64, muted: bool },
 }
 
-/// Stateless alert evaluation engine backed by SQLite `Storage`.
+/// Alert evaluation engine backed by SQLite `Storage` with a cached rolling 7-day baseline.
 #[derive(Debug, Default, Clone)]
-pub struct AlertEngine;
+pub struct AlertEngine {
+    baseline: Arc<RwLock<Option<RollingBaseline>>>,
+}
 
 impl AlertEngine {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Recomputes and caches the rolling multi-day baseline from SQLite.
+    pub fn refresh_baseline(&self, host: &HostInfo, cfg: &Config, storage: &Storage) {
+        match storage.compute_rolling_baseline(host, cfg) {
+            Ok(b) => {
+                self.set_baseline(b);
+            }
+            Err(e) => {
+                tracing::warn!("failed refreshing rolling stress baseline: {e}");
+            }
+        }
+    }
+
+    pub fn set_baseline(&self, baseline: RollingBaseline) {
+        if let Ok(mut guard) = self.baseline.write() {
+            *guard = Some(baseline);
+        }
+    }
+
+    pub fn cached_baseline(&self) -> Option<RollingBaseline> {
+        self.baseline.read().ok().and_then(|g| g.clone())
     }
 
     /// Evaluates all threshold metrics (with sustain, hysteresis, cooldown, and mute),
@@ -173,6 +203,7 @@ impl AlertEngine {
             for spec in specs {
                 self.evaluate_single_metric(&spec, sample, top_procs, host, cfg, store, chat_id);
             }
+            self.evaluate_calibrated_stress(sample, ring, top_procs, host, cfg, store, chat_id);
             self.evaluate_rapid_ram_climb(sample, ring, top_procs, host, cfg, store, chat_id);
         }
 
@@ -361,6 +392,213 @@ impl AlertEngine {
         }
     }
 
+    fn evaluate_calibrated_stress<S: AlertStore>(
+        &self,
+        sample: &Sample,
+        ring: &[Sample],
+        top_procs: &[ProcessGroup],
+        host: &HostInfo,
+        cfg: &Config,
+        store: &S,
+        chat_id: i64,
+    ) {
+        let win_mins = cfg.alerts.stress_window_mins.max(1);
+        let win_secs = (win_mins as i64).saturating_mul(60);
+        let rolling = compute_ring_rolling_stress(ring, sample.ts, win_secs, host.cpu_cores)
+            .unwrap_or_else(|| compute_stress_from_sample(sample, host.cpu_cores));
+
+        let baseline = self.cached_baseline();
+        let threshold = baseline
+            .as_ref()
+            .map(|b| {
+                b.effective_stress_threshold(
+                    cfg.alerts.stress_min_floor,
+                    cfg.alerts.stress_fallback_threshold,
+                )
+            })
+            .unwrap_or_else(|| {
+                cfg.alerts
+                    .stress_fallback_threshold
+                    .clamp(cfg.alerts.stress_min_floor.clamp(10.0, 90.0), 92.0)
+            });
+
+        if !rolling.total.is_finite() || !threshold.is_finite() || threshold <= 0.0 {
+            return;
+        }
+
+        let key = "system_stress";
+        let short_code = "stress";
+        let now = sample.ts;
+        let sustain_secs = cfg.alerts.stress_sustain_secs as i64;
+        let cooldown_secs = (cfg.alerts.cooldown_minutes as i64).saturating_mul(60);
+        let recover_threshold =
+            compute_recover_threshold(threshold, true, cfg.alerts.hysteresis_margin);
+
+        let existing = match store.get_alert_state(key) {
+            Ok(opt) => opt,
+            Err(e) => {
+                tracing::warn!("failed loading alert state for {key}: {e}");
+                None
+            }
+        };
+
+        let mut state = existing.clone().unwrap_or_else(|| default_alert_state(key));
+        let muted = is_metric_muted(store, &state, short_code, now);
+
+        let action = step_threshold_state(
+            &mut state,
+            now,
+            rolling.total,
+            threshold,
+            recover_threshold,
+            sustain_secs,
+            cooldown_secs,
+            muted,
+        );
+
+        let state_changed = existing
+            .as_ref()
+            .map(|prev| !alert_state_eq(prev, &state))
+            .unwrap_or_else(|| {
+                state.active
+                    || state.breach_since_ts.is_some()
+                    || state.recovery_since_ts.is_some()
+                    || state.last_sent_ts.is_some()
+            });
+
+        if state_changed {
+            if let Err(e) = store.upsert_alert_state(&state) {
+                tracing::warn!("failed persisting alert state for {key}: {e}");
+            }
+        }
+
+        let driver = rolling.driver;
+        let chart_metric = driver.chart_metric_code();
+
+        match action {
+            TransitionAction::None => {}
+            TransitionAction::FireBreach {
+                sustained_secs,
+                muted,
+            } => {
+                let detail = format!(
+                    "Sustained {} ({}m MA {:.1} >= p95 {:.1}, sustained {}{})",
+                    driver.label(),
+                    win_mins,
+                    rolling.total,
+                    threshold,
+                    format_duration(sustained_secs),
+                    if muted { ", muted" } else { "" },
+                );
+                if let Err(e) = store.insert_alert_event(
+                    now,
+                    key,
+                    "stress",
+                    Some(rolling.total),
+                    Some(threshold),
+                    Some(&detail),
+                ) {
+                    tracing::warn!("failed inserting stress alert_event: {e}");
+                }
+
+                if !muted && chat_id != 0 {
+                    let html = render_stress_incident_card(
+                        IncidentKind::Breach { sustained_secs },
+                        &rolling,
+                        threshold,
+                        baseline.as_ref(),
+                        win_mins,
+                        sample,
+                        top_procs,
+                        host,
+                        cfg,
+                    );
+                    let markup = incident_keyboard_json(chart_metric, key);
+                    if let Err(e) = store.enqueue_outbox(chat_id, &html, Some(&markup)) {
+                        tracing::warn!("failed enqueueing stress breach alert: {e}");
+                    }
+                }
+            }
+            TransitionAction::FireContinued { sustained_secs } => {
+                let detail = format!(
+                    "Sustained {} still elevated ({}m MA {:.1} >= p95 {:.1}, sustained {})",
+                    driver.label(),
+                    win_mins,
+                    rolling.total,
+                    threshold,
+                    format_duration(sustained_secs),
+                );
+                if let Err(e) = store.insert_alert_event(
+                    now,
+                    key,
+                    "continued",
+                    Some(rolling.total),
+                    Some(threshold),
+                    Some(&detail),
+                ) {
+                    tracing::warn!("failed inserting continued stress alert_event: {e}");
+                }
+
+                if chat_id != 0 {
+                    let html = render_stress_incident_card(
+                        IncidentKind::Continued { sustained_secs },
+                        &rolling,
+                        threshold,
+                        baseline.as_ref(),
+                        win_mins,
+                        sample,
+                        top_procs,
+                        host,
+                        cfg,
+                    );
+                    let markup = incident_keyboard_json(chart_metric, key);
+                    if let Err(e) = store.enqueue_outbox(chat_id, &html, Some(&markup)) {
+                        tracing::warn!("failed enqueueing continued stress alert: {e}");
+                    }
+                }
+            }
+            TransitionAction::FireRecovery {
+                incident_secs,
+                muted,
+            } => {
+                let detail = format!(
+                    "System stress recovered to {:.1} (threshold {:.1}, duration {})",
+                    rolling.total,
+                    threshold,
+                    format_duration(incident_secs),
+                );
+                if let Err(e) = store.insert_alert_event(
+                    now,
+                    key,
+                    "recovery",
+                    Some(rolling.total),
+                    Some(threshold),
+                    Some(&detail),
+                ) {
+                    tracing::warn!("failed inserting stress recovery alert_event: {e}");
+                }
+
+                if cfg.alerts.send_recovery && !muted && chat_id != 0 {
+                    let html = render_stress_incident_card(
+                        IncidentKind::Recovery { incident_secs },
+                        &rolling,
+                        threshold,
+                        baseline.as_ref(),
+                        win_mins,
+                        sample,
+                        top_procs,
+                        host,
+                        cfg,
+                    );
+                    let markup = incident_keyboard_json(chart_metric, key);
+                    if let Err(e) = store.enqueue_outbox(chat_id, &html, Some(&markup)) {
+                        tracing::warn!("failed enqueueing stress recovery alert: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     fn evaluate_rapid_ram_climb<S: AlertStore>(
         &self,
         sample: &Sample,
@@ -377,6 +615,12 @@ impl AlertEngine {
             return;
         }
         if !sample.mem.used_pct.is_finite() {
+            return;
+        }
+        // Ignore harmless RAM jumps when overall memory usage is comfortably low (e.g. 16% -> 36%).
+        if cfg.alerts.ram_rapid_climb_min_pct.is_finite()
+            && sample.mem.used_pct < cfg.alerts.ram_rapid_climb_min_pct
+        {
             return;
         }
 
@@ -787,17 +1031,7 @@ fn build_metric_specs(sample: &Sample, host: &HostInfo, cfg: &Config) -> Vec<Met
     let cores = host.cpu_cores.max(1) as f64;
     let mut specs = Vec::with_capacity(8);
 
-    specs.push(MetricSpec {
-        key: "cpu_load",
-        short_code: "cpu",
-        label: "CPU Usage",
-        unit: "%",
-        is_percentage: true,
-        proc_sort: ProcSort::Cpu,
-        value: sample.cpu.total_pct,
-        threshold: cfg.thresholds.cpu_load,
-    });
-
+    // Hard safety guardrails are always active.
     specs.push(MetricSpec {
         key: "ram_usage",
         short_code: "ram",
@@ -820,29 +1054,7 @@ fn build_metric_specs(sample: &Sample, host: &HostInfo, cfg: &Config) -> Vec<Met
         threshold: cfg.thresholds.disk_usage,
     });
 
-    specs.push(MetricSpec {
-        key: "load_per_core",
-        short_code: "load",
-        label: "Load per Core (1m)",
-        unit: " /core",
-        is_percentage: false,
-        proc_sort: ProcSort::Cpu,
-        value: sample.load.one / cores,
-        threshold: cfg.thresholds.load_per_core,
-    });
-
     if let Some(psi) = &sample.psi {
-        specs.push(MetricSpec {
-            key: "psi_cpu_some",
-            short_code: "psi_cpu",
-            label: "CPU Pressure (PSI some10)",
-            unit: "%",
-            is_percentage: true,
-            proc_sort: ProcSort::Cpu,
-            value: psi.cpu_some_avg10,
-            threshold: cfg.thresholds.psi_cpu_some,
-        });
-
         specs.push(MetricSpec {
             key: "psi_mem_some",
             short_code: "psi_mem",
@@ -852,17 +1064,6 @@ fn build_metric_specs(sample: &Sample, host: &HostInfo, cfg: &Config) -> Vec<Met
             proc_sort: ProcSort::Ram,
             value: psi.mem_some_avg10,
             threshold: cfg.thresholds.psi_mem_some,
-        });
-
-        specs.push(MetricSpec {
-            key: "psi_io_some",
-            short_code: "psi_io",
-            label: "I/O Pressure (PSI some10)",
-            unit: "%",
-            is_percentage: true,
-            proc_sort: ProcSort::Cpu,
-            value: psi.io_some_avg10,
-            threshold: cfg.thresholds.psi_io_some,
         });
     }
 
@@ -877,6 +1078,56 @@ fn build_metric_specs(sample: &Sample, host: &HostInfo, cfg: &Config) -> Vec<Met
             value: temp_c,
             threshold: cfg.thresholds.temperature,
         });
+    }
+
+    // Legacy raw-utilization thresholds are opt-in because calibrated sustained stress
+    // replaces noisy CPU/load/PSI spikes by default.
+    if cfg.alerts.legacy_static_alerts {
+        specs.push(MetricSpec {
+            key: "cpu_load",
+            short_code: "cpu",
+            label: "CPU Usage",
+            unit: "%",
+            is_percentage: true,
+            proc_sort: ProcSort::Cpu,
+            value: sample.cpu.total_pct,
+            threshold: cfg.thresholds.cpu_load,
+        });
+
+        specs.push(MetricSpec {
+            key: "load_per_core",
+            short_code: "load",
+            label: "Load per Core (1m)",
+            unit: " /core",
+            is_percentage: false,
+            proc_sort: ProcSort::Cpu,
+            value: sample.load.one / cores,
+            threshold: cfg.thresholds.load_per_core,
+        });
+
+        if let Some(psi) = &sample.psi {
+            specs.push(MetricSpec {
+                key: "psi_cpu_some",
+                short_code: "psi_cpu",
+                label: "CPU Pressure (PSI some10)",
+                unit: "%",
+                is_percentage: true,
+                proc_sort: ProcSort::Cpu,
+                value: psi.cpu_some_avg10,
+                threshold: cfg.thresholds.psi_cpu_some,
+            });
+
+            specs.push(MetricSpec {
+                key: "psi_io_some",
+                short_code: "psi_io",
+                label: "I/O Pressure (PSI some10)",
+                unit: "%",
+                is_percentage: true,
+                proc_sort: ProcSort::Cpu,
+                value: psi.io_some_avg10,
+                threshold: cfg.thresholds.psi_io_some,
+            });
+        }
     }
 
     specs
@@ -1031,6 +1282,98 @@ fn render_incident_card(
 
     if !matches!(kind, IncidentKind::Recovery { .. }) {
         append_top_procs(&mut html, top_procs, spec.proc_sort);
+    }
+
+    html
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stress_incident_card(
+    kind: IncidentKind,
+    rolling: &StressBreakdown,
+    threshold: f64,
+    baseline: Option<&RollingBaseline>,
+    win_mins: u64,
+    sample: &Sample,
+    top_procs: &[ProcessGroup],
+    host: &HostInfo,
+    cfg: &Config,
+) -> String {
+    let host_name = escape_html(host_display(host, cfg));
+    let driver = rolling.driver;
+    let driver_label = escape_html(driver.label());
+
+    let baseline_note = match baseline {
+        Some(b) if b.calibrated => format!(
+            "{}d p95: {:.1} · {}d MA: {:.1}",
+            b.window_days, threshold, b.window_days, b.stress.mean
+        ),
+        Some(b) => format!(
+            "warm-up ({:.1}h) · fallback: {:.1}",
+            b.span_hours, threshold
+        ),
+        None => format!("fallback: {:.1}", threshold),
+    };
+
+    let mut html = String::with_capacity(768);
+    match kind {
+        IncidentKind::Breach { sustained_secs } => {
+            html.push_str(&format!(
+                "{} <b>SUSTAINED STRESS: {driver_label}</b> on <b>{host_name}</b>\n\
+                 • Rolling {win_mins}m Stress: <b>{:.1}/100</b> (<code>{baseline_note}</code>)\n\
+                 • Sustained: <code>{}</code>\n",
+                driver.emoji(),
+                rolling.total,
+                format_duration(sustained_secs),
+            ));
+        }
+        IncidentKind::Continued { sustained_secs } => {
+            html.push_str(&format!(
+                "⚠️ <b>STILL STRESSED: {driver_label}</b> on <b>{host_name}</b>\n\
+                 • Rolling {win_mins}m Stress: <b>{:.1}/100</b> (<code>{baseline_note}</code>)\n\
+                 • Sustained: <code>{}</code>\n",
+                rolling.total,
+                format_duration(sustained_secs),
+            ));
+        }
+        IncidentKind::Recovery { incident_secs } => {
+            html.push_str(&format!(
+                "✅ <b>STRESS RECOVERED</b> on <b>{host_name}</b>\n\
+                 • Rolling {win_mins}m Stress: <b>{:.1}/100</b> (<code>{baseline_note}</code>)\n\
+                 • Episode duration: <code>{}</code>\n",
+                rolling.total,
+                format_duration(incident_secs),
+            ));
+        }
+    }
+
+    html.push_str(&format!(
+        "• Drivers: <code>CPU {:.0} · Mem {:.0} · IO {:.0}{}</code>\n",
+        rolling.cpu,
+        rolling.mem,
+        rolling.io,
+        if sample.temperature_c.is_some() {
+            format!(" · Temp {:.0}", rolling.thermal)
+        } else {
+            String::new()
+        }
+    ));
+
+    html.push_str(&format!(
+        "• Live: <code>CPU {:.1}% · Load5 {:.2} ({}c) · RAM {:.1}%</code>\n",
+        sample.cpu.total_pct,
+        sample.load.five,
+        host.cpu_cores.max(1),
+        sample.mem.used_pct,
+    ));
+    append_psi_line(&mut html, sample);
+
+    if !matches!(kind, IncidentKind::Recovery { .. }) {
+        let sort = match driver {
+            StressDriver::MemoryPressure => ProcSort::Ram,
+            _ => ProcSort::Cpu,
+        };
+        append_top_procs(&mut html, top_procs, sort);
     }
 
     html
@@ -1382,6 +1725,7 @@ mod tests {
         let host = test_host();
         let procs = test_procs();
         let mut cfg = Config::default();
+        cfg.alerts.legacy_static_alerts = true;
         cfg.alerts.sustain_secs = 60;
         cfg.alerts.hysteresis_margin = 7.0;
         cfg.alerts.cooldown_minutes = 30;
@@ -1440,6 +1784,7 @@ mod tests {
         let store = MockStore::default();
         let host = test_host();
         let mut cfg = Config::default();
+        cfg.alerts.legacy_static_alerts = true;
         cfg.alerts.sustain_secs = 0;
 
         // Global mute suppresses alerts until t=2000
@@ -1472,14 +1817,21 @@ mod tests {
         cfg.thresholds.ram_usage = 95.0; // keep below static threshold to test predictive climb
         cfg.alerts.ram_rapid_climb_pct = 18.0;
         cfg.alerts.ram_rapid_climb_window_mins = 10;
+        cfg.alerts.ram_rapid_climb_min_pct = 65.0;
         cfg.alerts.cooldown_minutes = 30;
 
+        // Low-RAM jump (16% -> 38%) is ignored by ram_rapid_climb_min_pct!
+        let low_ring = vec![test_sample(900, 10.0, 16.0)];
+        let low_curr = test_sample(1000, 10.0, 38.0);
+        engine.evaluate_sample_with_store(&low_curr, &low_ring, &procs, &host, &cfg, &store, 42);
+        assert!(store.outbox_items().is_empty());
+
         let ring = vec![
-            test_sample(1000, 10.0, 40.0),
-            test_sample(1100, 10.0, 45.0),
-            test_sample(1200, 10.0, 52.0),
+            test_sample(1000, 10.0, 46.0),
+            test_sample(1100, 10.0, 52.0),
+            test_sample(1200, 10.0, 60.0),
         ];
-        let curr = test_sample(1300, 10.0, 62.0); // +22% in 5m -> triggers!
+        let curr = test_sample(1300, 10.0, 68.0); // +22% in 5m and >= 65% floor -> triggers!
 
         engine.evaluate_sample_with_store(&curr, &ring, &procs, &host, &cfg, &store, 42);
         let out = store.outbox_items();
@@ -1489,7 +1841,7 @@ mod tests {
         assert!(out[0].2.as_deref().unwrap().contains("chart:ram:1"));
 
         // Second evaluation inside cooldown does not re-send
-        let curr2 = test_sample(1360, 10.0, 65.0);
+        let curr2 = test_sample(1360, 10.0, 70.0);
         engine.evaluate_sample_with_store(&curr2, &ring, &procs, &host, &cfg, &store, 42);
         assert_eq!(store.outbox_items().len(), 1);
     }
@@ -1564,12 +1916,63 @@ mod tests {
         s.temperature_c = None;
         s.psi = None;
         let specs = build_metric_specs(&s, &host, &cfg);
-        // Only cpu_load, ram_usage, disk_usage, load_per_core when psi & temp are None
-        assert_eq!(specs.len(), 4);
+        // Default mode: hard guardrails only (ram_usage, disk_usage) when psi & temp are None
+        assert_eq!(specs.len(), 2);
 
         s.temperature_c = Some(78.0);
         let specs_with_temp = build_metric_specs(&s, &host, &cfg);
-        assert_eq!(specs_with_temp.len(), 5);
+        assert_eq!(specs_with_temp.len(), 3);
         assert!(specs_with_temp.iter().any(|m| m.key == "temperature"));
+    }
+
+    #[test]
+    fn test_calibrated_stress_ignores_uncontended_cpu_and_alerts_on_sustained_contention() {
+        let engine = AlertEngine::new();
+        let mut baseline = RollingBaseline::default();
+        baseline.window_days = 7;
+        baseline.sustain_window_mins = 5;
+        baseline.calibrated = true;
+        baseline.span_hours = 168.0;
+        baseline.stress.count = 1000;
+        baseline.stress.mean = 12.0;
+        baseline.stress.p95 = 48.0;
+        engine.set_baseline(baseline);
+
+        let store = MockStore::default();
+        let host = test_host();
+        let procs = test_procs();
+        let mut cfg = Config::default();
+        cfg.alerts.stress_window_mins = 5;
+        cfg.alerts.stress_sustain_secs = 120;
+        cfg.alerts.stress_min_floor = 35.0;
+
+        // 1. Productive 95% CPU with low PSI & normal load -> ZERO alerts!
+        let mut busy_ring = Vec::new();
+        for t in (1000..=1300).step_by(30) {
+            let s = test_sample(t, 95.0, 30.0);
+            busy_ring.push(s.clone());
+            engine.evaluate_sample_with_store(&s, &busy_ring, &procs, &host, &cfg, &store, 42);
+        }
+        assert!(
+            store.outbox_items().is_empty(),
+            "productive CPU work without contention must not alert"
+        );
+
+        // 2. Real sustained CPU contention (high PSI + high load_5m) > 7d p95 (48.0) for 120s -> ONE consolidated stress alert!
+        let mut stressed_ring = Vec::new();
+        for t in (2000..=2180).step_by(30) {
+            let mut s = test_sample(t, 98.0, 32.0);
+            s.load.five = 10.0; // 2.5 / core
+            s.psi.as_mut().unwrap().cpu_some_avg10 = 62.0;
+            s.psi.as_mut().unwrap().cpu_some_avg60 = 60.0;
+            stressed_ring.push(s.clone());
+            engine.evaluate_sample_with_store(&s, &stressed_ring, &procs, &host, &cfg, &store, 42);
+        }
+
+        let out = store.outbox_items();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.contains("SUSTAINED STRESS: CPU Contention"));
+        assert!(out[0].1.contains("7d p95: 48.0"));
+        assert!(out[0].1.contains("rustc&lt;test&gt;"));
     }
 }

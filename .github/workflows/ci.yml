@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-v2]
+  pull_request:
+    branches: [main, rust-v2]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Test & Smoke Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compile check (warnings as errors)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --all-targets
+
+      - name: Run unit test suite
+        run: cargo test
+
+      - name: CLI smoke check
+        run: |
+          cargo run -- version
+          cargo run -- --config config.example.toml config show > /dev/null
+          cargo run -- --config config.example.toml status
+          cargo run -- --config config.example.toml stress --hours 24

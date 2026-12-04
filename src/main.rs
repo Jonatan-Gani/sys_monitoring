@@ -29,6 +29,13 @@ enum Commands {
     /// Print a live telemetry snapshot in the terminal
     Status,
 
+    /// Print calibrated sustained-stress breakdown, 7-day rolling baseline, and abnormal episodes
+    Stress {
+        /// Lookback window in hours for episode & percentile analysis
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
+
     /// Run comprehensive health checks (exits non-zero if any critical check fails)
     Doctor,
 
@@ -130,6 +137,7 @@ async fn main() -> ExitCode {
     let result: anyhow::Result<bool> = match parsed.command {
         Commands::Daemon => cli::run_daemon(&config_path).await.map(|()| true),
         Commands::Status => cli::cmd_status(&config_path).await.map(|()| true),
+        Commands::Stress { hours } => cli::cmd_stress(&config_path, hours).await.map(|()| true),
         Commands::Doctor => cli::cmd_doctor(&config_path).await,
         Commands::Init => cli::cmd_init(&config_path).await.map(|()| true),
         Commands::Install { system } => cli::cmd_install(&config_path, system).await.map(|()| true),

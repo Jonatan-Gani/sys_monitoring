@@ -36,11 +36,21 @@ send_recovery = true
 sustain_secs = 60
 # Hysteresis margin (% points below threshold required to recover)
 hysteresis_margin = 7.0
-# Alert on rapid RAM climb (percentage points gained within window_minutes)
+# Alert on rapid RAM climb (percentage points gained within window_minutes, only when RAM >= min_pct)
 ram_rapid_climb_pct = 18.0
 ram_rapid_climb_window_mins = 10
+ram_rapid_climb_min_pct = 65.0
 # Alert when linear disk-usage projection predicts full within N days (0 = disable)
 disk_full_warn_days = 7.0
+# Rolling baseline calibration for sustained multi-signal stress (95p)
+baseline_days = 7
+stress_window_mins = 5
+stress_sustain_secs = 120
+stress_min_floor = 35.0
+stress_fallback_threshold = 55.0
+baseline_min_hours = 6
+# Keep false (recommended) to replace noisy raw CPU/load/PSI alerts with calibrated stress
+legacy_static_alerts = false
 
 [thresholds]
 cpu_load = 90.0
