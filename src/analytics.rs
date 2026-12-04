@@ -338,7 +338,7 @@ fn compute_stress_core(
     let psi_io_score = psi_io
         .map(|p| (sanitize(p) / 40.0).clamp(0.0, 1.0) * 100.0)
         .unwrap_or(0.0);
-    let iowait_score = (iowait_pct / 30.0).clamp(0.0, 100.0) * 100.0;
+    let iowait_score = (iowait_pct / 30.0).clamp(0.0, 1.0) * 100.0;
     let blocked_score = ((procs_blocked as f64) / cores.max(2.0)).clamp(0.0, 1.0) * 100.0;
     let io_stress = if psi_io.is_some() {
         (0.55 * psi_io_score + 0.35 * iowait_score + 0.10 * blocked_score).clamp(0.0, 100.0)
@@ -921,6 +921,20 @@ mod tests {
         assert_eq!(analytics.episodes.len(), 2);
         assert_eq!(analytics.dominant_driver, StressDriver::CpuContention);
         assert!(analytics.stressed_mins >= 20);
+    }
+
+    #[test]
+    fn iowait_ratio_is_clamped_before_scaling() {
+        // 90% iowait with 0% PSI I/O and 0 blocked procs:
+        // iowait_score should cap at 100.0, so io_stress = 0.35 * 100.0 = 35.0 (not 100.0).
+        let mut s = make_sample(1000, 10.0, 0.5, 0.0, 20.0, 0.0, 0.0);
+        s.cpu.iowait_pct = 90.0;
+        let b = compute_stress_from_sample(&s, 4);
+        assert!(
+            (b.io - 35.0).abs() < 1e-6,
+            "expected io_stress = 35.0, got {:.2}",
+            b.io
+        );
     }
 
     #[test]

@@ -2366,6 +2366,8 @@ async fn cmd_unmute(ctx: &BotContext, chat_id: i64, args: &[String]) {
         let mut last_err = None;
         for key in [
             "all",
+            "system_stress",
+            "stress",
             "cpu_load",
             "cpu",
             "ram_usage",
@@ -2433,6 +2435,8 @@ fn mute_key_with_aliases(storage: &Storage, key: &str, until: Option<i64>) -> an
 
 fn alert_key_alias(key: &str) -> Option<&'static str> {
     match key {
+        "stress" => Some("system_stress"),
+        "system_stress" => Some("stress"),
         "cpu" => Some("cpu_load"),
         "cpu_load" => Some("cpu"),
         "ram" | "mem" | "memory" => Some("ram_usage"),
